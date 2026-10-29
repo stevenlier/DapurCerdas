@@ -1,0 +1,8 @@
+streamlit
+pandas
+pillow
+torch
+transformers
+accelerate
+qwen-vl-utils
+sentence-transformers
