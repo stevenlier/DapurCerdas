@@ -24,6 +24,9 @@ VISION_API_KEY = os.getenv("VISION_API_KEY", "").strip()
 # KONFIGURASI APLIKASI
 # =========================================================
 
+# Ambang minimal kecocokan semantik Sentence-BERT.
+SBERT_THRESHOLD = 0.85
+
 st.set_page_config(
     page_title="DapurCerdas",
     page_icon="🥗",
@@ -345,6 +348,8 @@ defaults = {
     "confirmed_ingredients": [],
     "recommendations": [],
     "recommendation_input": [],
+    "semantic_filtered_inputs": [],
+    "semantic_rejected_inputs": [],
     "confirmed_ingredient_quantities": {},
 }
 
@@ -431,59 +436,163 @@ def show_ingredient_chips(ingredients):
 
 
 @st.cache_resource(show_spinner="Memuat model SBERT dan embedding resep...")
-def get_sbert_matcher():
-    """Memuat model dan embedding sekali selama sesi server Streamlit."""
-    return SBERTRecipeMatcher(csv_path=str(BASE_DIR / "resep.csv"), threshold=0.65)
+def get_sbert_matcher(threshold=SBERT_THRESHOLD):
+    """Memuat model dan embedding sekali selama sesi server Streamlit.
+
+    Threshold menjadi argumen cache agar instance dengan konfigurasi lama
+    (misalnya 0.65) tidak dipakai kembali.
+    """
+    return SBERTRecipeMatcher(
+        csv_path=str(BASE_DIR / "resep.csv"),
+        threshold=threshold,
+    )
 
 
 
-def detect_ingredients_via_api(image_bytes, api_url, api_key=""):
-    """Kirim foto ke API Qwen2-VL dan pertahankan nama serta jumlah bahan."""
+
+def detect_ingredients_via_api(
+    image_bytes,
+    api_url,
+    api_key="",
+    filename="ingredient_image"
+):
+    """
+    Mengirim gambar asli ke API Qwen2-VL.
+    Mempertahankan format JPG, JPEG, PNG, dan WEBP.
+    Mengembalikan hasil deteksi beserta diagnostik.
+    """
+
     if not api_url.strip():
-        raise ValueError("VISION_API_URL belum diatur. Isi URL dasar ngrok di file .env.")
+        raise ValueError("VISION_API_URL belum diatur.")
+
     if not api_key.strip():
-        raise ValueError("VISION_API_KEY belum diatur. Isi API key DapurCerdas yang sama dengan Colab di file .env.")
+        raise ValueError("VISION_API_KEY belum diatur.")
+
+    if not image_bytes:
+        raise ValueError("Gambar kosong.")
+
+    # ==============================================
+    # DETEKSI FORMAT ASLI GAMBAR
+    # ==============================================
+
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        image_format = img.format
+
+    format_map = {
+        "JPEG": ("jpg", "image/jpeg"),
+        "PNG": ("png", "image/png"),
+        "WEBP": ("webp", "image/webp")
+    }
+
+    if image_format not in format_map:
+        raise ValueError(
+            f"Format gambar tidak didukung: {image_format}"
+        )
+
+    extension, mime_type = format_map[image_format]
+
+    # ==============================================
+    # PENGIRIMAN GAMBAR ASLI
+    # TANPA RESIZE DAN KOMPRESI
+    # ==============================================
 
     endpoint = api_url.strip().rstrip("/")
+
     if not endpoint.endswith("/detect"):
         endpoint += "/detect"
 
-    headers = {"X-API-Key": api_key.strip()} if api_key.strip() else {}
-    files = {"file": ("ingredient_image.jpg", image_bytes, "image/jpeg")}
+    headers = {
+        "X-API-Key": api_key.strip()
+    }
 
-    response = requests.post(endpoint, files=files, headers=headers, timeout=180)
+    files = {
+        "file": (
+            f"ingredient_image.{extension}",
+            image_bytes,
+            mime_type
+        )
+    }
+
+    response = requests.post(
+        endpoint,
+        files=files,
+        headers=headers,
+        timeout=180
+    )
+
     response.raise_for_status()
+
     payload = response.json()
 
-    raw_ingredients = payload.get("ingredients", [])
-    if not isinstance(raw_ingredients, list):
-        raise ValueError("Respons API tidak berisi daftar 'ingredients' yang valid.")
+    # ==============================================
+    # VALIDASI RESPONS API
+    # ==============================================
 
-    # Mendukung kedua format API:
-    # ["tomato", "garlic"] dan [{"name": "tomato", "quantity": 2}, ...]
+    raw_ingredients = payload.get(
+        "ingredients",
+        []
+    )
+
+    if not isinstance(raw_ingredients, list):
+        raise ValueError(
+            "Respons API tidak berisi daftar ingredients yang valid."
+        )
+
+    # ==============================================
+    # GABUNGKAN NAMA BAHAN
+    # ==============================================
+
     merged = {}
+
     for item in raw_ingredients:
+
         if isinstance(item, dict):
-            name = str(item.get("name", "")).strip().strip("-• \"'")
+
+            name = str(
+                item.get("name", "")
+            ).strip().lower()
+
             quantity = item.get("quantity", 1)
+
         else:
-            name = str(item).strip().strip("-• \"'")
+
+            name = str(item).strip().lower()
             quantity = 1
 
         if not name:
             continue
+
         try:
             quantity = max(1, int(float(quantity)))
         except (TypeError, ValueError):
             quantity = 1
 
         key = name.casefold()
+
         if key in merged:
             merged[key]["quantity"] += quantity
-        else:
-            merged[key] = {"name": name, "quantity": quantity}
 
-    return list(merged.values())
+        else:
+            merged[key] = {
+                "name": name,
+                "quantity": quantity
+            }
+
+    # ==============================================
+    # KEMBALIKAN HASIL DAN DIAGNOSTIK
+    # ==============================================
+
+    return {
+        "ingredients": list(merged.values()),
+        "raw_output": payload.get("raw_output", ""),
+        "json_status": payload.get("json_status", ""),
+        "image_format": image_format,
+        "image_resolution": payload.get(
+            "image_resolution",
+            {}
+        )
+    }
+
 
 
 
@@ -498,9 +607,12 @@ def show_recipe_card(recipe, rank):
         with right:
             st.metric("Skor matching", f"{recipe['score']:.3f}")
 
+        matched_count = recipe.get("matched_ingredient_count", len(recipe.get("matched_ingredients", [])))
+        ner_count = recipe.get("ner_ingredient_count", len(recipe.get("ingredients", [])))
         st.caption(
-            f"Cakupan bahan: {recipe['coverage']:.0%} · "
-            f"Rata-rata similarity: {recipe['similarity_mean']:.3f}"
+            f"Cakupan bahan NER: {recipe['coverage']:.1%} "
+            f"({matched_count}/{ner_count} bahan cocok) · "
+            f"Rata-rata similarity bahan cocok: {recipe['similarity_mean']:.3f}"
         )
 
         st.markdown("**Daftar bahan yang dibutuhkan**")
@@ -528,10 +640,10 @@ def show_recipe_card(recipe, rank):
 
         missing = recipe.get("missing_ingredients", [])
         if missing:
-            st.markdown("**Bahan yang belum terkonfirmasi tersedia**")
+            st.markdown("**Bahan NER yang tidak lolos threshold (tidak digunakan untuk rekomendasi)**")
             show_ingredient_chips(missing)
         else:
-            st.success("Semua bahan resep melewati ambang similarity yang digunakan.")
+            st.success("Semua bahan NER pada resep ini memiliki pasangan dengan similarity minimal 0.85.")
 
         with st.expander("👨‍🍳 Lihat Cara Memasak", expanded=False):
             directions = recipe.get("directions")
@@ -750,9 +862,7 @@ if page == "Beranda":
 
     st.markdown("### Siap mencari inspirasi masakan?")
     st.markdown("Mulai dengan foto bahan yang tersedia di rumah.")
-    if st.button("Mulai deteksi bahan →", type="primary", use_container_width=True):
-        go_to_page("Deteksi Bahan")
-        st.rerun()
+
 
     show_page_navigation("Beranda")
 
@@ -832,41 +942,122 @@ elif page == "Deteksi Bahan":
             # Konfigurasi layanan dikelola secara lokal melalui file .env oleh pengembang.
             st.caption("Layanan deteksi foto sementara tidak tersedia.")
 
+        
         if st.button(
             "🔎 Proses gambar dengan Qwen2-VL",
             type="primary",
             use_container_width=True,
-            disabled=(not bool(st.session_state.image_bytes) or not config_ready),
+            disabled=(
+                not bool(st.session_state.image_bytes)
+                or not config_ready
+            ),
         ):
             try:
-                with st.spinner("Mengirim gambar ke Qwen2-VL di Google Colab..."):
-                    detected = detect_ingredients_via_api(
+                with st.spinner(
+                    "Mengirim gambar ke Qwen2-VL di Google Colab..."
+                ):
+
+                    api_result = detect_ingredients_via_api(
                         st.session_state.image_bytes,
                         api_url,
                         api_key,
+                        st.session_state.image_name
                     )
 
+                # Ambil daftar bahan dari respons API
+                detected = api_result["ingredients"]
+
                 if not detected:
-                    st.warning("Qwen2-VL tidak menemukan nama bahan. Coba foto yang lebih jelas.")
+
+                    st.warning(
+                        "Qwen2-VL belum menemukan bahan makanan."
+                    )
+
+                    with st.expander("Diagnostik deteksi"):
+
+                        st.write(
+                            "Format:",
+                            api_result["image_format"]
+                        )
+
+                        st.write(
+                            "Resolusi:",
+                            api_result["image_resolution"]
+                        )
+
+                        st.write(
+                            "JSON Status:",
+                            api_result["json_status"]
+                        )
+
+                        st.code(
+                            api_result["raw_output"]
+                        )
+
                 else:
-                    # Simpan data terstruktur agar jumlah dari Qwen tidak hilang.
+
+                    # Simpan hasil deteksi
                     st.session_state.detected_ingredient_items = detected
+
                     st.session_state.detected_ingredients = [
                         item["name"] for item in detected
                     ]
+
                     st.session_state.confirmed_ingredients = []
                     st.session_state.recommendations = []
                     st.session_state.confirmed_ingredient_quantities = {}
-                    # Paksa halaman validasi memuat ulang nama dan jumlah hasil deteksi terbaru.
-                    st.session_state.pop("validation_items", None)
-                    st.session_state.pop("validation_source", None)
-                    st.success(f"Deteksi berhasil: {len(detected)} bahan ditemukan.")
+
+                    # Reset data validasi sebelumnya
+                    st.session_state.pop(
+                        "validation_items", None
+                    )
+
+                    st.session_state.pop(
+                        "validation_source", None
+                    )
+
+                    st.success(
+                        f"Deteksi berhasil: {len(detected)} bahan ditemukan."
+                    )
+
+                    with st.expander("Detail hasil deteksi"):
+
+                        st.write(
+                            "Format:",
+                            api_result["image_format"]
+                        )
+
+                        st.write(
+                            "Resolusi:",
+                            api_result["image_resolution"]
+                        )
+
+                        st.write(
+                            "JSON Status:",
+                            api_result["json_status"]
+                        )
+
+                        st.json(detected)
+
             except requests.exceptions.Timeout:
-                st.error("Permintaan ke Colab melewati batas waktu. Pastikan runtime Colab masih aktif lalu coba lagi.")
+
+                st.error(
+                    "Permintaan ke Colab melewati batas waktu. "
+                    "Pastikan runtime Colab masih aktif."
+                )
+
             except requests.exceptions.RequestException as error:
-                st.error(f"Tidak dapat menghubungi API Colab: {error}")
+
+                st.error(
+                    f"Tidak dapat menghubungi API Colab: {error}"
+                )
+
             except Exception as error:
-                st.error(f"Deteksi gagal: {error}")
+
+                st.error(
+                    f"Deteksi gagal: {error}"
+                )
+
 
     if st.session_state.detected_ingredients:
         st.divider()
@@ -1099,6 +1290,7 @@ elif page == "Rekomendasi Resep":
                 ["Sentence-BERT + cosine similarity"],
                 disabled=True,
             )
+            st.caption(f"Threshold kecocokan semantik: ≥ {SBERT_THRESHOLD:.2f}")
 
         if st.button(
             "✨ Cari Resep",
@@ -1106,7 +1298,7 @@ elif page == "Rekomendasi Resep":
             use_container_width=True,
         ):
             try:
-                matcher = get_sbert_matcher()
+                matcher = get_sbert_matcher(threshold=SBERT_THRESHOLD)
                 with st.spinner("Mencocokkan bahan dengan dataset resep..."):
                     ranked = matcher.recommend(
                         user_ingredients=ingredients,
@@ -1125,6 +1317,12 @@ elif page == "Rekomendasi Resep":
 
                 st.session_state.recommendations = ranked
                 st.session_state.recommendation_input = list(ingredients)
+                st.session_state.semantic_filtered_inputs = (
+                    matcher.last_filtered_user_ingredients.copy()
+                )
+                st.session_state.semantic_rejected_inputs = (
+                    matcher.last_rejected_user_ingredients.copy()
+                )
             except Exception as error:
                 st.session_state.recommendations = []
                 st.error(f"Gagal menjalankan SBERT: {error}")
@@ -1137,14 +1335,24 @@ elif page == "Rekomendasi Resep":
             st.divider()
             st.subheader("Hasil rekomendasi SBERT")
             st.caption(
-                "Skor adalah skor gabungan dari cakupan bahan yang melewati "
-                "ambang similarity dan rata-rata similarity. Skor bukan probabilitas."
+                "Skor menggabungkan cakupan bahan NER yang lolos threshold 0.85 "
+                "dan rata-rata similarity dari bahan yang cocok saja. Skor bukan probabilitas."
             )
 
             col1, col2, col3 = st.columns(3)
             col1.metric("Bahan pengguna", len(ingredients))
             col2.metric("Resep ditampilkan", len(results))
             col3.metric("Model semantik", "SBERT aktif")
+
+            filtered_inputs = st.session_state.get("semantic_filtered_inputs", [])
+            rejected_inputs = st.session_state.get("semantic_rejected_inputs", [])
+
+            st.markdown("**Bahan input yang lolos threshold dan digunakan untuk rekomendasi**")
+            show_ingredient_chips(filtered_inputs)
+
+            if rejected_inputs:
+                st.markdown("**Bahan input yang tidak digunakan (tidak mencapai threshold 0.85)**")
+                show_ingredient_chips(rejected_inputs)
 
             for rank, recipe in enumerate(results, start=1):
                 show_recipe_card(recipe, rank)
